@@ -358,11 +358,11 @@ function checkIsMac(): boolean {
   return /Macintosh|Mac OS X/i.test(navigator.userAgent);
 }
 
-async function handleCopyFromTerminal(
-  term: Terminal,
-  onNotify?: (msg: string) => void
-) {
-  const selection = term.getSelection();
+function handleCopyFromTerminal(term: Terminal, onNotify?: (msg: string) => void) {
+  return copyTerminalText(term.getSelection(), onNotify);
+}
+
+async function copyTerminalText(selection: string, onNotify?: (msg: string) => void) {
   if (selection) {
     try {
       try {
@@ -382,8 +382,11 @@ async function handleCopyFromTerminal(
 let lastPasteTimestamp = 0;
 let lastPastedContent = "";
 
-async function safePasteToTerminal(term: Terminal) {
+let pendingSelectionCopy = Promise.resolve();
+
+async function safePasteToTerminal(term: Terminal, fromRightClick = false) {
   try {
+    if (fromRightClick) await pendingSelectionCopy;
     let text = "";
     try {
       text = await readText();
@@ -392,14 +395,15 @@ async function safePasteToTerminal(term: Terminal) {
     }
     if (!text) return;
 
-    const now = Date.now();
-    if (now - lastPasteTimestamp < 350 && lastPastedContent === text) {
-      // Duplicate paste within 350ms window — ignore
-      return;
+    if (fromRightClick) {
+      if (!term.element?.isConnected || getComputedStyle(term.element).visibility !== "visible") return;
+      if (!useSettingsStore.getState().selectToCopyPaste || term.modes.mouseTrackingMode !== "none") return;
+    } else {
+      const now = Date.now();
+      if (now - lastPasteTimestamp < 350 && lastPastedContent === text) return;
+      lastPasteTimestamp = now;
+      lastPastedContent = text;
     }
-
-    lastPasteTimestamp = now;
-    lastPastedContent = text;
     // Uses xterm's bracketed paste mode which emits cleanly through term.onData (with multi-terminal sync)
     term.paste(text);
   } catch (err) {
@@ -436,36 +440,47 @@ function adjustTerminalFontSize(
   }
 }
 
-// Select-to-copy: when enabled in Settings, selecting text copies it to the
-// clipboard once the selection settles (debounced, so a drag writes once
-// instead of once per intermediate selection) and shows the same toast as a
-// manual copy. The setting is read live so toggling it applies immediately.
-// Terminals are pooled and outlive the component, so this is re-bound on every
-// mount (like the shortcuts) to keep the toast callback pointing at the
-// mounted view.
-const selectToCopyBindings = new WeakMap<Terminal, { dispose: () => void }>();
+function bindSelectToCopy(term: Terminal, onCopyNotify: (msg: string) => void) {
+  const element = term.element;
+  const screen = element?.querySelector(".xterm-screen");
+  if (!element || !screen) return;
+  const ownerWindow = element.ownerDocument.defaultView;
+  if (!ownerWindow) return;
 
-function bindSelectToCopy(term: Terminal, onCopyNotify?: (msg: string) => void) {
-  selectToCopyBindings.get(term)?.dispose();
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  const listener = term.onSelectionChange(() => {
-    if (timer) {
-      clearTimeout(timer);
-      timer = null;
-    }
-    if (!useSettingsStore.getState().selectToCopyPaste) return;
-    if (!term.getSelection()) return;
-    timer = setTimeout(() => {
-      timer = null;
-      void handleCopyFromTerminal(term, onCopyNotify);
-    }, 200);
-  });
-  selectToCopyBindings.set(term, {
-    dispose: () => {
-      if (timer) clearTimeout(timer);
-      listener.dispose();
-    },
-  });
+  let active = true;
+  let selecting = false;
+  const selectionStart = (event: MouseEvent) => {
+    if (event.button !== 0) return;
+    const forceSelection = checkIsMac()
+      ? event.altKey && term.options.macOptionClickForcesSelection
+      : event.shiftKey;
+    selecting = useSettingsStore.getState().selectToCopyPaste &&
+      event.target instanceof Node && screen.contains(event.target) &&
+      (term.modes.mouseTrackingMode === "none" || Boolean(forceSelection));
+  };
+  const cancelSelection = () => { selecting = false; };
+  const selectionEnd = (event: MouseEvent) => {
+    if (event.button !== 0 || !selecting) return;
+    cancelSelection();
+    const text = term.getSelection();
+    if (!text || !useSettingsStore.getState().selectToCopyPaste) return;
+    pendingSelectionCopy = pendingSelectionCopy.then(() => {
+      if (!active || !element.isConnected || !useSettingsStore.getState().selectToCopyPaste) return;
+      return copyTerminalText(text, (msg) => { if (active) onCopyNotify(msg); });
+    });
+  };
+
+  // xterm handles the drag's mouseup on document; window runs after it,
+  // without treating programmatic selections (such as search) as copies.
+  element.addEventListener("mousedown", selectionStart, true);
+  ownerWindow.addEventListener("mouseup", selectionEnd);
+  ownerWindow.addEventListener("blur", cancelSelection);
+  return () => {
+    active = false;
+    element.removeEventListener("mousedown", selectionStart, true);
+    ownerWindow.removeEventListener("mouseup", selectionEnd);
+    ownerWindow.removeEventListener("blur", cancelSelection);
+  };
 }
 
 function bindTerminalShortcuts(
@@ -712,23 +727,20 @@ export function XtermView({ sessionId, hostId, visible, isFocused = true }: Xter
 
   const isMac = checkIsMac();
 
+  const copyToastTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const showCopyToast = useCallback((msg: string) => {
+    clearTimeout(copyToastTimer.current);
     setCopyToast(msg);
-    setTimeout(() => {
-      setCopyToast((prev) => (prev === msg ? null : prev));
-    }, 1800);
+    copyToastTimer.current = setTimeout(() => setCopyToast(null), 1800);
   }, []);
 
   const handleContextMenu = (e: React.MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
-    // When select-to-copy / right-click-to-paste is on, right-click pastes
-    // directly instead of opening the menu. Uses the same debounced paste
-    // path as Ctrl+Shift+V / the menu's Paste action.
-    if (useSettingsStore.getState().selectToCopyPaste) {
-      if (termRef.current) {
-        void safePasteToTerminal(termRef.current);
-      }
+    const term = termRef.current;
+    if (term && e.button === 2 && !e.shiftKey && useSettingsStore.getState().selectToCopyPaste) {
+      // Mouse-aware applications already received the click from xterm.
+      if (term.modes.mouseTrackingMode === "none") void safePasteToTerminal(term, true);
       return;
     }
     const hasSel = Boolean(termRef.current?.hasSelection());
@@ -885,7 +897,6 @@ export function XtermView({ sessionId, hostId, visible, isFocused = true }: Xter
         () => setIsSearchOpen(true),
         () => handleCopilotShortcut(sessionId)
       );
-      bindSelectToCopy(entry.term, showCopyToast);
 
       if (entry.element.parentElement !== containerRef.current) {
         containerRef.current.appendChild(entry.element);
@@ -985,7 +996,6 @@ export function XtermView({ sessionId, hostId, visible, isFocused = true }: Xter
         () => setIsSearchOpen(true),
         () => handleCopilotShortcut(sessionId)
       );
-      bindSelectToCopy(term, showCopyToast);
 
       // Keystroke forwarding (supports broadcast to interconnected split panes)
       const dataDisposable = term.onData((data) => {
@@ -1088,6 +1098,8 @@ export function XtermView({ sessionId, hostId, visible, isFocused = true }: Xter
       startConnection(initialCols, initialRows);
     }
 
+    const unbindSelectToCopy = bindSelectToCopy(entry.term, showCopyToast);
+
     // Debounced resize observer to prevent layout thrashing and IPC flooding during animations (sidebar toggle, split dragging)
     let resizeTimer: ReturnType<typeof setTimeout> | null = null;
     const handleResize = () => {
@@ -1131,6 +1143,8 @@ export function XtermView({ sessionId, hostId, visible, isFocused = true }: Xter
     resizeObserver.observe(containerRef.current);
 
     return () => {
+      unbindSelectToCopy?.();
+      clearTimeout(copyToastTimer.current);
       if (resizeTimer) clearTimeout(resizeTimer);
       resizeObserver.disconnect();
       // Remove wrapper from container so it can be re-appended on next mount if moved
